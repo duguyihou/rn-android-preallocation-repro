@@ -101,6 +101,44 @@ The JS thread time is everything the thread ran in the 60 ms before the
 mount batch, which includes the unmount a frame earlier, so it is longer
 than the render alone.
 
+## A fix, and how it was checked
+
+`patches/preallocate-between-frames.patch` makes the first view queued ask
+the UI thread to drain the queue and run the pre-mount items straight away,
+without waiting for the next frame callback. On this branch
+(`fix-verification`) the app builds React Native 0.89.0-rc.3 from the
+sources in `node_modules` (see `android/settings.gradle`), so the patch
+takes effect:
+
+```sh
+npm install
+(cd node_modules/react-native && patch -p1 < ../../patches/preallocate-between-frames.patch)
+cd android && ./gradlew :app:assembleRelease -PreactNativeArchitectures=arm64-v8a
+```
+
+The source build needs CMake 3.30.5 in the Android SDK and, without the
+SDK's command-line tools, fails looking for `sdkmanager`.
+
+Same phone, release builds from source, three launches of each, taken
+alternately. Medians over the 13 mounts of each phase:
+
+| | without the patch | with the patch |
+|---|---|---|
+| Fast phases: mounts preceded by `premountViews` | 0–1 of 13 | 13 of 13 |
+| Fast phases: `CREATE` instructions in the mount batch | 21 | 0 |
+| Fast phases: `mountViews` duration | 2.3–3.5 ms | 0.56–0.80 ms |
+| Slow phase: `mountViews` duration | 1.10–1.17 ms | 0.45–0.49 ms |
+| JS thread time before the mount, fast phases | 7.4–8.2 ms | 7.7–8.4 ms |
+| `premountViews` time before the mount | 0 ms fast, 1.4–1.9 ms slow | 3.3–5.0 ms |
+
+The views are created ahead of the mount in every phase and the mount
+batch is four to five times shorter. The time spent creating them is not
+smaller: about 4.5 ms in `premountViews` against 3 ms inside the batch. In
+one trace of each build with CPU frequency recorded, the pre-mount work
+between frames ran at a median of 0.56 GHz, against 1.36 GHz for pre-mount
+work inside a frame callback, which would account for it; this app is idle
+between mounts.
+
 On a 60 Hz display the frame interval is 16.7 ms, so `SPIN_MS` in `App.tsx`
 may need raising (to about 0.8) before the slow phase spans a tick.
 

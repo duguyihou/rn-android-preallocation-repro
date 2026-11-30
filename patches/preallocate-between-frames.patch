@@ -1,0 +1,121 @@
+diff --git a/ReactAndroid/src/main/java/com/facebook/react/fabric/FabricUIManager.java b/ReactAndroid/src/main/java/com/facebook/react/fabric/FabricUIManager.java
+index 2727e880d0..3cf991ccf8 100644
+--- a/ReactAndroid/src/main/java/com/facebook/react/fabric/FabricUIManager.java
++++ b/ReactAndroid/src/main/java/com/facebook/react/fabric/FabricUIManager.java
+@@ -940,6 +940,33 @@ public class FabricUIManager
+             isLayoutable));
+   }
+ 
++  /**
++   * Called from C++ when a view is queued for preallocation and no drain has been requested yet.
++   * The frame callback drains the queue once per frame; this drains it between frames too, so
++   * that the views of a render that commits before the next frame are still created ahead of
++   * their mount.
++   */
++  @SuppressLint("NotInvokedPrivateMethod") // Called from C++ via JNI
++  @SuppressWarnings("unused")
++  @AnyThread
++  @ThreadConfined(ANY)
++  private void requestPreallocateViewsDrain() {
++    UiThreadUtil.runOnUiThread(mDrainPreallocateViewsRunnable);
++  }
++
++  private final Runnable mDrainPreallocateViewsRunnable =
++      new Runnable() {
++        @Override
++        public void run() {
++          FabricUIManagerBinding binding = mBinding;
++          if (mDestroyed || binding == null) {
++            return;
++          }
++          binding.drainPreallocateViewsQueue();
++          mMountItemDispatcher.dispatchPreMountItemsBetweenFrames();
++        }
++      };
++
+   @SuppressLint("NotInvokedPrivateMethod") // Called from C++ via JNI
+   @SuppressWarnings("unused")
+   @AnyThread
+diff --git a/ReactAndroid/src/main/java/com/facebook/react/fabric/mounting/MountItemDispatcher.kt b/ReactAndroid/src/main/java/com/facebook/react/fabric/mounting/MountItemDispatcher.kt
+index e2068b372e..033566f0d0 100644
+--- a/ReactAndroid/src/main/java/com/facebook/react/fabric/mounting/MountItemDispatcher.kt
++++ b/ReactAndroid/src/main/java/com/facebook/react/fabric/mounting/MountItemDispatcher.kt
+@@ -372,6 +372,20 @@ internal class MountItemDispatcher(
+     dispatchPreMountItemsImpl(deadline)
+   }
+ 
++  /**
++   * Executes pre-mount items outside of a frame callback, in what is left of the budget of the
++   * last frame. Items that do not fit stay queued for the next frame callback.
++   */
++  @UiThread
++  @ThreadConfined(UI)
++  fun dispatchPreMountItemsBetweenFrames() {
++    if (preMountItems.isEmpty()) {
++      return
++    }
++
++    dispatchPreMountItemsImpl(lastFrameTimeNanos + FRAME_TIME_NS / 2)
++  }
++
+   private fun dispatchPreMountItemsImpl(deadline: Long) {
+     Systrace.beginSection(Systrace.TRACE_TAG_REACT, "MountItemDispatcher::premountViews")
+ 
+diff --git a/ReactAndroid/src/main/jni/react/fabric/FabricMountingManager.cpp b/ReactAndroid/src/main/jni/react/fabric/FabricMountingManager.cpp
+index c20cefc009..df56873c2f 100644
+--- a/ReactAndroid/src/main/jni/react/fabric/FabricMountingManager.cpp
++++ b/ReactAndroid/src/main/jni/react/fabric/FabricMountingManager.cpp
+@@ -1118,6 +1118,10 @@ void FabricMountingManager::drainPreallocateViewsQueue() {
+   std::vector<QueuedView> queuedViews;
+   std::vector<ShadowView> shadowViews;
+ 
++  // Cleared before the queue is taken: a view queued from here on requests a
++  // drain of its own, which may find the queue empty but never misses a view.
++  preallocateDrainRequested_.store(false);
++
+   {
+     std::lock_guard lock(preallocateMutex_);
+     std::swap(queuedViews, preallocatedViewsQueue_);
+@@ -1232,6 +1236,16 @@ void FabricMountingManager::maybePreallocateShadowNode(
+         {.shadowView = std::move(shadowView),
+          .family = shadowNode.getFamilyShared()});
+   }
++
++  // The frame callback drains the queue once per frame. A render that commits
++  // before the next frame would get no views preallocated at all, so the UI
++  // thread is also asked to drain as soon as there is something queued.
++  if (!preallocateDrainRequested_.exchange(true)) {
++    static auto requestPreallocateViewsDrain =
++        JFabricUIManager::javaClassStatic()->getMethod<void()>(
++            "requestPreallocateViewsDrain");
++    requestPreallocateViewsDrain(javaUIManager_);
++  }
+ }
+ 
+ void FabricMountingManager::preallocateRegisteredView(
+diff --git a/ReactAndroid/src/main/jni/react/fabric/FabricMountingManager.h b/ReactAndroid/src/main/jni/react/fabric/FabricMountingManager.h
+index b835826de4..0a229148b0 100644
+--- a/ReactAndroid/src/main/jni/react/fabric/FabricMountingManager.h
++++ b/ReactAndroid/src/main/jni/react/fabric/FabricMountingManager.h
+@@ -7,6 +7,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <memory>
+ #include <mutex>
+ #include <unordered_map>
+@@ -127,6 +128,13 @@ class FabricMountingManager final {
+    */
+   std::vector<QueuedView> preallocatedViewsQueue_{};
+ 
++  /*
++   * True from the moment a drain of preallocatedViewsQueue_ has been requested
++   * on the UI thread until a drain starts, so that queueing many views asks
++   * for one drain, with one JNI call.
++   */
++  std::atomic<bool> preallocateDrainRequested_{false};
++
+   enum class AllocatedViewState { Preallocated, Mounted };
+ 
+   struct AllocatedView {
