@@ -84,12 +84,29 @@ The one slow-phase mount that was not premounted (third launch) is the one
 whose render took 8 ms instead of 10–11: it fitted between two frame ticks,
 and its batch carried all 21 `CREATE`s.
 
+### React Native 0.89.0-rc.3
+
+The [`rn-0.89.0-rc.3`](https://github.com/duguyihou/rn-android-preallocation-repro/tree/rn-0.89.0-rc.3)
+branch is the same app on 0.89.0-rc.3. Same phone, release build, three
+launches:
+
+| | fast | slow | fast again |
+|---|---|---|---|
+| JS thread time before the mount | 8.2–8.4 ms | 12.3–12.9 ms | 8.1–8.4 ms |
+| Mounts preceded by `premountViews` | 0, 0, 0 of 13 | 12, 13, 13 of 13 | 1, 0, 0 of 13 |
+| `CREATE` instructions in the mount batch | 21 | 7–8 | 21 |
+| `mountViews` duration | 3.1–3.7 ms | 1.08–1.16 ms | 2.4–3.8 ms |
+
+The JS thread time is everything the thread ran in the 60 ms before the
+mount batch, which includes the unmount a frame earlier, so it is longer
+than the render alone.
+
 On a 60 Hz display the frame interval is 16.7 ms, so `SPIN_MS` in `App.tsx`
 may need raising (to about 0.8) before the slow phase spans a tick.
 
 ## Why
 
-Read in React Native 0.88.1:
+Read in React Native 0.88.1; the same code is in 0.89.0-rc.3:
 
 1. `FabricMountingManager::maybePreallocateShadowNode` (JS thread) only
    pushes the node onto `preallocatedViewsQueue_`.
